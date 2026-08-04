@@ -1,0 +1,19 @@
+[project]
+name = "agent-guardrail"
+version = "0.1.0"
+description = "Cost and step guardrails for AI agent loops, with a wall-clock GPU-second cost model for self-hosted inference (RunPod Serverless included)."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+runpod = ["runpod>=1.6.0"]
+langgraph = ["langgraph>=0.2.0"]
+dev = ["pytest>=7.0.0"]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["agent_guardrail*"]
