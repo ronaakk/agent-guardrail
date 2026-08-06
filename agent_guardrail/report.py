@@ -27,6 +27,17 @@ class RunReport:
         """Steps that ran as a fallback after a failure-streak downgrade (see Guardrail.call)."""
         return [r for r in self.records if "downgraded_from" in r.metadata]
 
+    @property
+    def velocity_trips(self) -> list[StepRecord]:
+        """Steps that tripped the throughput / step-time circuit breaker."""
+        return [r for r in self.records if "velocity_tripped" in r.metadata]
+
+    @property
+    def prefix_cache_misses(self) -> list[StepRecord]:
+        """Steps whose prompt prefix changed since the last call under the same
+        step name -- a likely vLLM Automatic-Prefix-Cache miss."""
+        return [r for r in self.records if r.metadata.get("prefix_changed")]
+
     def summary(self) -> str:
         header = f"{'STEP':<24}{'TIME(s)':>10}{'COST($)':>12}"
         lines = [header, "-" * len(header)]
@@ -37,6 +48,17 @@ class RunReport:
                 if "failed_attempts" in r.metadata:
                     note += f" after {r.metadata['failed_attempts']} failed attempt(s)"
                 lines.append(note)
+            if "tokens_per_second" in r.metadata:
+                lines.append(
+                    f"  {r.metadata['tokens_per_second']:.1f} tok/s "
+                    f"({r.metadata['output_tokens']} tokens)"
+                )
+            if r.metadata.get("prefix_changed"):
+                lines.append(
+                    f"  ⚠ prefix changed since last '{r.name}' call -- expect a cache miss"
+                )
+            if "velocity_tripped" in r.metadata:
+                lines.append(f"  ⚠ {r.metadata['velocity_tripped']}")
         lines.append("-" * len(header))
         lines.append(f"{'TOTAL':<24}{'':>10}{self.total_cost_usd:>12.5f}")
         if self.capped:
