@@ -62,9 +62,35 @@ python examples/runpod_demo.py
 ```
 
 Nothing runs against RunPod until both variables are set — the examples
-read them at import and fail loudly rather than falling back to any
-default endpoint. If you only want to see how the library behaves, use
-`examples/mock_demo.py`, which never touches the network.
+exit with a message rather than falling back to any default endpoint. If
+you only want to see how the library behaves, use `examples/mock_demo.py`,
+which never touches the network.
+
+### Develop locally, then flip one URL
+
+The endpoint examples talk to any OpenAI-compatible server, so the same
+agent code runs against free local inference and against a paid GPU:
+
+```bash
+pip install "git+https://github.com/ronaakk/agent-guardrail.git#egg=agent-guardrail[openai]"
+
+# free: no GPU, no keys, no spend
+ollama serve && ollama pull qwen2.5:3b
+python examples/agent_loop_demo.py
+
+# the identical loop, on your own RunPod endpoint
+python examples/agent_loop_demo.py --runpod
+```
+
+Deploy the **preset vLLM worker** from the RunPod console — paste a
+HuggingFace model ID and you're done. You do not need to write a handler
+or build a Docker image for this; the custom-worker path in RunPod's docs
+is for serving something they don't already package, and hand-rolling
+vLLM serving would add a registry and image-build surface with no bearing
+on what this library does. `agent_guardrail/integrations/openai_compat.py`
+is what talks to it.
+
+`RUNPOD_ENDPOINT_ID` accepts either a bare ID or the URL from the console.
 
 Before you point this at a real endpoint:
 
@@ -141,14 +167,36 @@ cooldown). A decorator form is also available:
 def call_expensive_model(prompt): ...
 ```
 
+`call()` also takes `prefix=` and `fallback_prefix=` for cache tracking,
+and `tokens_from=` / `ttft_from=` to feed the velocity breakers from the
+return value. The two prefixes are separate because a downgrade normally
+means a different prompt — sharing one baseline would report a cache miss
+on every fallback and tell you nothing about real drift.
+
+Against a live endpoint with a failure injected into the first `critique`
+(`examples/agent_loop_demo.py --runpod --fail-critique`):
+
+```
+critique              1.71     0.00033
+critique:short        1.52     0.00029
+  ↳ downgraded from 'critique' after 1 failed attempt(s)
+...
+critique:short        1.36     0.00026
+  ↳ downgraded from 'critique'
+```
+
+Round one paid for the failed call — **failed calls are not free**, and
+the report says so. Round two never attempted `critique` at all. That
+skipped call is the saving.
+
 `record_failure` / `should_downgrade` / `reset_failure_streak` are still
-there directly if you want to make the retry/downgrade decision yourself —
-useful for cases where something else already owns the control flow, like
-a LangGraph conditional edge. See `examples/langgraph_runpod_demo.py` for
-that pattern: a two-node LangGraph graph against one real RunPod endpoint,
-where the fallback node just asks for a shorter generation on the *same*
-endpoint (cheaper because RunPod bills by wall-clock GPU-second) instead
-of retrying the failed call.
+there directly for when something else already owns control flow, like a
+LangGraph conditional edge. See `examples/langgraph_runpod_demo.py`: the
+nodes report outcomes to the guardrail and the conditional edge asks it
+which way to go, rather than putting two routers in one graph. Its
+fallback also just asks for a shorter generation on the *same* endpoint —
+under per-second billing fewer tokens is less wall-clock, so that's a real
+saving with no second deployment to maintain.
 
 ## The throughput circuit breaker
 
@@ -230,6 +278,22 @@ any end-to-end rate — generation looks fine, because it is fine.
 `run_end_to_end_throughput()` and `run_decode_throughput()` in the demo
 run the identical workload both ways. Two steps that both take ~0.45s and
 are both ~4x slower than baseline get opposite verdicts, correctly.
+
+This isn't only a mock-demo effect. Real numbers from
+`examples/agent_loop_demo.py --runpod` against a Qwen2.5-7B vLLM worker on
+a 24GB RunPod endpoint:
+
+| step | end-to-end | decode-only | TTFT |
+| --- | --- | --- | --- |
+| plan | 19.6 tok/s | 28.0 tok/s | 0.77s |
+| draft | 15.5 tok/s | 25.7 tok/s | 2.25s |
+| critique | 11.8 tok/s | 27.3 tok/s | 1.73s |
+| revise | 20.1 tok/s | 26.1 tok/s | 1.29s |
+
+The endpoint held ~26-28 tok/s the whole run. End-to-end swung **1.7x**;
+decode swung **1.1x**. Every bit of that spread was prefill and queueing,
+and a ratio breaker on the end-to-end number would have fired on a
+perfectly healthy `critique` step.
 
 If you can't stream, `prefill_grace_seconds=0.4` subtracts a fixed
 estimate instead. Cruder — a wrong constant skews every number — but

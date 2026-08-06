@@ -662,3 +662,72 @@ def test_add_cost_context_reaches_the_cost_fn():
 
     assert seen == {"gpu_type": "A100", "execution_seconds": 2.0}
     assert guardrail.report().records[-1].cost_usd == 0.002
+
+
+# -- prefix tracking through call() / guarded() ------------------------
+
+
+def test_call_tracks_prefix_drift_on_the_primary_step():
+    guardrail = Guardrail(max_steps=10)
+    guardrail.call("llm", lambda: "ok", prefix="system v1")
+    guardrail.call("llm", lambda: "ok", prefix="system v2")
+    misses = guardrail.report().prefix_cache_misses
+    assert len(misses) == 1
+    assert misses[0].name == "llm"
+
+
+def test_call_without_prefix_tracks_nothing():
+    guardrail = Guardrail(max_steps=10)
+    guardrail.call("llm", lambda: "ok")
+    guardrail.call("llm", lambda: "ok")
+    assert guardrail.report().prefix_cache_misses == []
+
+
+def test_fallback_prefix_is_tracked_separately_from_the_primary():
+    """
+    A downgrade normally means a different prompt. If both steps shared one
+    prefix baseline, every fallback would report a cache miss and tell you
+    nothing about whether the primary prefix is actually drifting.
+    """
+    def failing():
+        raise RuntimeError("down")
+
+    guardrail = Guardrail(max_steps=20)
+    for _ in range(3):
+        try:
+            guardrail.call(
+                "llm", failing, fallback=lambda: "cheap", threshold=0,
+                prefix="primary system prompt",
+                fallback_prefix="shorter fallback prompt",
+            )
+        except RuntimeError:
+            pass
+
+    # Both prefixes were constant across the run, so nothing drifted --
+    # despite primary and fallback prompts differing from each other.
+    assert guardrail.report().prefix_cache_misses == []
+
+
+def test_fallback_prefix_drift_is_still_detected():
+    guardrail = Guardrail(max_steps=20)
+    guardrail.record_failure("llm")  # push it straight to the sticky fallback
+    for version in ("fb v1", "fb v1", "fb v2"):
+        guardrail.call(
+            "llm", lambda: "primary", fallback=lambda: "cheap", threshold=0,
+            prefix="constant primary", fallback_prefix=version,
+        )
+    misses = guardrail.report().prefix_cache_misses
+    assert len(misses) == 1
+    assert misses[0].name == "llm:fallback"
+
+
+def test_guarded_decorator_passes_prefix_through():
+    guardrail = Guardrail(max_steps=10)
+
+    @guardrail.guarded("llm", prefix="system v1")
+    def call_model():
+        return "ok"
+
+    call_model()
+    assert "prefix_changed" not in guardrail.report().records[-1].metadata
+    assert guardrail._last_prefix_hash.get("llm") is not None

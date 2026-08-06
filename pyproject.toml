@@ -8,6 +8,7 @@ dependencies = []
 
 [project.optional-dependencies]
 runpod = ["runpod>=1.6.0"]
+openai = ["openai>=1.30.0"]
 langgraph = ["langgraph>=0.2.0"]
 dev = ["pytest>=7.0.0"]
 

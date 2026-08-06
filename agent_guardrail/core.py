@@ -534,9 +534,10 @@ class Guardrail:
         failed_attempts: Optional[int] = None,
         tokens_from: Optional[Callable[[Any], int]] = None,
         ttft_from: Optional[Callable[[Any], float]] = None,
+        fallback_prefix: Optional[str] = None,
     ) -> Any:
         fb_name = fallback_name or f"{name}:fallback"
-        ctx = self.step(fb_name)
+        ctx = self.step(fb_name, prefix=fallback_prefix)
         with ctx:
             result = fallback(*args, **kwargs)
             self._extract_telemetry(ctx, result, tokens_from, ttft_from)
@@ -555,6 +556,8 @@ class Guardrail:
         fallback_name: Optional[str] = None,
         tokens_from: Optional[Callable[[Any], int]] = None,
         ttft_from: Optional[Callable[[Any], float]] = None,
+        prefix: Optional[str] = None,
+        fallback_prefix: Optional[str] = None,
         **kwargs: Any,
     ) -> Any:
         """
@@ -576,15 +579,23 @@ class Guardrail:
         tokens_from=lambda r: r.usage.completion_tokens. Supplying ttft_from
         is what upgrades the throughput check from end-to-end to decode-only,
         so it stops confusing a long prompt with a slow endpoint.
+
+        prefix / fallback_prefix turn on prefix-cache drift detection for the
+        two steps this may run. They're separate because a downgrade usually
+        means a different prompt, and folding both into one value would
+        report a cache miss every time a fallback fired -- which says nothing
+        about whether your *primary* prefix is drifting. Leave either None to
+        skip tracking for that step.
         """
         if fallback is not None and self.should_downgrade(name, threshold):
             # Already over threshold for this name -- don't pay for fn again.
             return self._invoke_fallback(
                 name, fallback, fallback_name, args, kwargs,
                 tokens_from=tokens_from, ttft_from=ttft_from,
+                fallback_prefix=fallback_prefix,
             )
 
-        ctx = self.step(name)
+        ctx = self.step(name, prefix=prefix)
         try:
             with ctx:
                 result = fn(*args, **kwargs)
@@ -598,6 +609,7 @@ class Guardrail:
             return self._invoke_fallback(
                 name, fallback, fallback_name, args, kwargs,
                 failed_attempts=count, tokens_from=tokens_from, ttft_from=ttft_from,
+                fallback_prefix=fallback_prefix,
             )
         else:
             self.reset_failure_streak(name)
@@ -611,6 +623,8 @@ class Guardrail:
         fallback_name: Optional[str] = None,
         tokens_from: Optional[Callable[[Any], int]] = None,
         ttft_from: Optional[Callable[[Any], float]] = None,
+        prefix: Optional[str] = None,
+        fallback_prefix: Optional[str] = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Decorator form of call(): @guardrail.guarded("llm_call", fallback=cheaper_fn)"""
 
@@ -626,6 +640,8 @@ class Guardrail:
                     fallback_name=fallback_name,
                     tokens_from=tokens_from,
                     ttft_from=ttft_from,
+                    prefix=prefix,
+                    fallback_prefix=fallback_prefix,
                     **kwargs,
                 )
 

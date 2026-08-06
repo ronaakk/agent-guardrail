@@ -53,16 +53,42 @@ PRICING_URL = "https://www.runpod.io/pricing"
 
 # $ per GPU-second, approximate, Serverless flex pricing.
 #
+# Keyed by VRAM tier, because that's how Serverless actually bills. When you
+# create an endpoint you pick a tier and enable several GPU models within it
+# (a 24GB endpoint might accept an RTX 3090, an L4 and an RTX A5000), and
+# RunPod hands you whichever is free at the same per-second price. Pricing by
+# GPU model would imply a precision the billing doesn't have.
+#
 # TREAT AS ILLUSTRATIVE. These are here so the examples run and the math is
-# inspectable, not because they're authoritative. Your actual rate depends on
-# tier (flex vs active), region, and whatever RunPod is charging this month.
-# Override with rate_table= or RUNPOD_USD_PER_SECOND.
+# inspectable, not because they're authoritative. Your real rate also depends
+# on flex vs active workers and region. Override with rate_table= or
+# RUNPOD_USD_PER_SECOND.
 DEFAULT_RUNPOD_RATES = {
-    "L4": 0.00019,
-    "RTX4000": 0.00016,
-    "RTX4090": 0.00031,
-    "A100": 0.00076,
-    "H200": 0.00165,
+    "16GB": 0.00016,
+    "24GB": 0.00019,
+    "48GB": 0.00031,
+    "80GB": 0.00076,
+    "141GB": 0.00165,
+}
+
+# GPU model -> the tier it bills under, so gpu_type="RTX3090" still resolves.
+# Convenience only: two models in one tier cost the same per second even
+# though their throughput differs, which is precisely why the guardrail
+# calibrates tok/s from observed behavior instead of from the GPU name.
+GPU_TIERS = {
+    "RTX4000": "16GB",
+    "RTX3090": "24GB",
+    "RTX4090": "24GB",
+    "RTXA5000": "24GB",
+    "A5000": "24GB",
+    "L4": "24GB",
+    "PRO6000MIG24GB": "24GB",
+    "RTXPRO6000MIG24GB": "24GB",
+    "A6000": "48GB",
+    "L40S": "48GB",
+    "A100": "80GB",
+    "H100": "80GB",
+    "H200": "141GB",
 }
 
 # Rough container-init time by model size, for estimating the cold-start
@@ -79,7 +105,8 @@ class UnknownGpuTypeError(ValueError):
 
 def resolve_rate(gpu_type: str, rate_table: Optional[dict] = None) -> float:
     """
-    Returns $/GPU-second for `gpu_type`.
+    Returns $/GPU-second for a VRAM tier ("24GB") or a GPU model ("RTX3090",
+    resolved to its tier via GPU_TIERS).
 
     Resolution order, most trustworthy first:
       1. `rate_table` passed by the caller
@@ -88,7 +115,8 @@ def resolve_rate(gpu_type: str, rate_table: Optional[dict] = None) -> float:
          table this library ships
       3. `DEFAULT_RUNPOD_RATES` (the dated snapshot above)
 
-    Raises UnknownGpuTypeError if the type isn't in the resolved table.
+    Raises UnknownGpuTypeError rather than guessing, because a silently wrong
+    rate makes every cap in the run wrong in the direction you'd notice last.
     """
     if rate_table is not None:
         table = rate_table
@@ -97,14 +125,18 @@ def resolve_rate(gpu_type: str, rate_table: Optional[dict] = None) -> float:
     else:
         table = DEFAULT_RUNPOD_RATES
 
-    if gpu_type not in table:
-        raise UnknownGpuTypeError(
-            f"No rate for GPU type {gpu_type!r}. Known: {sorted(table)}. "
-            f"Pass rate_table={{{gpu_type!r}: <usd_per_second>}} or set "
-            f"RUNPOD_USD_PER_SECOND, using your real rate from {PRICING_URL}. "
-            "Refusing to guess -- a wrong rate makes every cap in this run wrong."
-        )
-    return table[gpu_type]
+    key = gpu_type.upper().replace(" ", "").replace("-", "").replace("_", "")
+    for candidate in (gpu_type, key, GPU_TIERS.get(key, "")):
+        if candidate in table:
+            return table[candidate]
+
+    raise UnknownGpuTypeError(
+        f"No rate for {gpu_type!r}. Known tiers: {sorted(table)}; known GPU "
+        f"models: {sorted(GPU_TIERS)}. Pass rate_table={{{gpu_type!r}: "
+        f"<usd_per_second>}} or set RUNPOD_USD_PER_SECOND from your own "
+        f"console ({PRICING_URL}). Refusing to guess -- a wrong rate makes "
+        "every cap in this run wrong."
+    )
 
 
 def mock_cost_fn(elapsed_seconds: float, rate_per_sec: float = 0.0001, **_) -> float:
@@ -114,7 +146,7 @@ def mock_cost_fn(elapsed_seconds: float, rate_per_sec: float = 0.0001, **_) -> f
 
 def runpod_gpu_second_cost_fn(
     elapsed_seconds: float,
-    gpu_type: str = "RTX4090",
+    gpu_type: str = "24GB",
     rate_table: Optional[dict] = None,
     execution_seconds: Optional[float] = None,
     cold_start_seconds: float = 0.0,
@@ -153,7 +185,7 @@ def runpod_gpu_second_cost_fn(
 
 def estimate_idle_cost(
     idle_timeout_seconds: float,
-    gpu_type: str = "RTX4090",
+    gpu_type: str = "24GB",
     rate_table: Optional[dict] = None,
 ) -> float:
     """
