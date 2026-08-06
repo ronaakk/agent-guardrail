@@ -140,6 +140,54 @@ A cost guardrail that quietly mis-prices is worse than no guardrail, so
 `describe_rates()` prints exactly what a run priced against, so it can go
 in a log instead of staying implicit.
 
+## What it actually saves: a measured runaway loop
+
+`examples/runaway_loop_demo.py` runs the most common agent shape there is —
+draft, critique, revise, repeat — against a real GPU endpoint, twice. Same
+loop, same endpoint, same task. The only difference is whether the guards
+are switched on. Both runs are metered by the same `Guardrail` instance
+type, so the two cost figures are directly comparable rather than one being
+estimated.
+
+Measured on Qwen2.5-7B, RunPod Serverless, 24GB tier:
+
+| | unbounded | guarded |
+| --- | --- | --- |
+| iterations | 10 | 3 |
+| steps | 21 | 8 |
+| GPU-seconds | 129.0 | 45.7 |
+| **cost** | **$0.02451** | **$0.00869** |
+| final answer | 167 words | 169 words |
+
+**The answer stopped materially changing at iteration 4. Everything after
+that cost $0.01619 — 66% of the run — and moved under 3% of the text.**
+
+That's the whole thesis in one number. Per-iteration cost is flat, because
+every round rents the GPU for about the same wall-clock time. Value per
+iteration is not flat; it decays. Nothing in a token count shows you that
+gap, and RunPod's console shows you one aggregate figure for the month.
+
+The similarity figure is stdlib `difflib`, so "stopped changing" is
+measured, not asserted. Two runs produced 55% and 66% waste — the digits
+move, the shape doesn't. It's a single task on a single model; treat the
+shape as the finding.
+
+Run it yourself for free against Ollama, no GPU or API key:
+
+```bash
+ollama serve && ollama pull qwen2.5:3b
+python examples/runaway_loop_demo.py
+```
+
+The unbounded version isn't a strawman: it has an iteration cap, which is
+the safeguard people actually reach for. That cap is the problem — it's a
+guess about how many rounds are useful, made once, in units (iterations)
+that have nothing to do with what you're billed for (seconds).
+`--exit-condition` adds the other common fix, asking the critic to reply
+DONE. Worth trying, and worth knowing it's a request rather than a bound:
+on the first run of this demo the model said DONE on iteration 1, and on
+others it never said it at all.
+
 ## The smart-retry hook
 
 A hard cap alone is a blunt instrument. A meaningful share of real-world
