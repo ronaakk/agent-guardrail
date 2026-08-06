@@ -39,7 +39,10 @@ class Guardrail:
         cost_fn: Callable[..., float] = mock_cost_fn,
         on_exceed: str = "raise",  # "raise" | "degrade"
         min_throughput_ratio: Optional[float] = None,
+        min_tokens_per_second: Optional[float] = None,
+        max_ttft_multiplier: Optional[float] = None,
         max_step_time_multiplier: Optional[float] = None,
+        prefill_grace_seconds: Optional[float] = None,
         min_output_tokens: int = 20,
         min_step_seconds: float = 0.25,
     ):
@@ -47,11 +50,13 @@ class Guardrail:
             max_cost_usd is None
             and max_steps is None
             and min_throughput_ratio is None
+            and min_tokens_per_second is None
+            and max_ttft_multiplier is None
             and max_step_time_multiplier is None
         ):
             raise ValueError(
                 "Set at least one of max_cost_usd, max_steps, min_throughput_ratio, "
-                "or max_step_time_multiplier."
+                "min_tokens_per_second, max_ttft_multiplier, or max_step_time_multiplier."
             )
         self.max_cost_usd = max_cost_usd
         self.max_steps = max_steps
@@ -59,30 +64,55 @@ class Guardrail:
         self.cost_fn = cost_fn
         self.on_exceed = on_exceed
 
-        # Throughput circuit breaker: trip when a step's output tokens/second
-        # drops BELOW this fraction of that same step's own historical rate.
+        # Throughput circuit breaker: trip when a step's generation rate drops
+        # BELOW this fraction of that same step's own historical rate.
         # e.g. 0.3 == "bail if this step is running at under 30% of normal."
         # None disables the check entirely.
         self.min_throughput_ratio = min_throughput_ratio
-        # Fallback breaker for steps with no token count (tool calls, DB reads):
-        # trip when elapsed time exceeds this multiple of the step's own average.
-        # Weaker signal than throughput - see _check_step_time. None disables.
+        # Absolute tokens/second floor. Unlike the ratio check this needs no
+        # history, so it's the only throughput guard that can fire on a step
+        # name's FIRST call. Set it well under anything healthy (0.5-2 tok/s):
+        # it's asserting "nothing working ever runs this slow," not predicting
+        # normal speed, which is why it doesn't need a per-GPU table.
+        self.min_tokens_per_second = min_tokens_per_second
+        # Time-to-first-token breaker: trip when TTFT balloons relative to the
+        # step's own average. Diagnoses the opposite problem from the
+        # throughput check -- queueing / cold starts / prefill blowup, where
+        # the endpoint generates fine once it starts. Needs ctx.first_token_seconds.
+        self.max_ttft_multiplier = max_ttft_multiplier
+        # Fallback breaker for steps with no usable token count (tool calls, DB
+        # reads): trip when elapsed time exceeds this multiple of the step's own
+        # average. Weaker signal -- see _check_step_time. None disables.
         self.max_step_time_multiplier = max_step_time_multiplier
-        # Noise floor for the throughput check: below this many output tokens,
-        # tokens/second is statistical noise, so the check is skipped.
+        # Non-streaming approximation of TTFT: assume roughly this much of each
+        # step is prefill and exclude it from the throughput denominator. Use
+        # only when you can't measure ctx.first_token_seconds; a wrong constant
+        # here skews every throughput number. None means no adjustment.
+        self.prefill_grace_seconds = prefill_grace_seconds
+        # Noise floor for end-to-end throughput: below this many output tokens,
+        # fixed overhead swamps the rate and it stops meaning anything. Only
+        # applies when we could NOT separate prefill from decode -- with
+        # ctx.first_token_seconds supplied the confound is gone and the floor
+        # would just create a blind spot. See _throughput_is_noise.
         self.min_output_tokens = min_output_tokens
-        # Noise floor for the elapsed-time fallback: a 0.001s -> 0.01s jump is a
-        # "real" 10x by ratio but meaningless in absolute terms.
+        # Floor on billable time for every breaker. A step that took 0.02s cost
+        # essentially nothing; halting a run over its ratio is a false positive
+        # no matter how bad the ratio looks. Under GPU-second billing "did this
+        # burn real time" is the question that actually matters.
         self.min_step_seconds = min_step_seconds
 
         self._report = RunReport()
         self._failure_streak: dict[str, int] = {}
-        # Per-step-name history of observed tokens/second, used as the
-        # self-calibrating baseline for the throughput breaker. Keyed by step
-        # name so a slow node type is never compared against a fast one.
-        self._tps_history: dict[str, list[float]] = {}
+        # Self-calibrating baseline for the throughput breaker, keyed by
+        # (step name, basis) -- see _throughput_basis. Per name so a slow node
+        # type is never compared against a fast one; per basis so a
+        # decode-only rate is never compared against an end-to-end one, which
+        # would be a straight units mismatch.
+        self._tps_history: dict[tuple, list[float]] = {}
         # Same idea for the elapsed-time fallback breaker.
         self._step_time_history: dict[str, list[float]] = {}
+        # And for time-to-first-token.
+        self._ttft_history: dict[str, list[float]] = {}
         # Last-seen prompt-prefix hash per step name, for detecting drift that
         # would blow vLLM's prefix cache. Stores hashes, not the prefixes
         # themselves, so a long run doesn't retain every system prompt.
@@ -105,20 +135,65 @@ class Guardrail:
         elapsed: float,
         cost_kwargs: dict,
         output_tokens: Optional[int] = None,
+        first_token_seconds: Optional[float] = None,
         prefix: Optional[str] = None,
     ) -> StepRecord:
         cost = self.cost_fn(elapsed, **cost_kwargs)
         record = StepRecord(name=name, elapsed_seconds=elapsed, cost_usd=cost)
-        if output_tokens is not None:
-            record.metadata["output_tokens"] = output_tokens
-            if elapsed > 0:
-                record.metadata["tokens_per_second"] = output_tokens / elapsed
+        self._measure(record, elapsed, output_tokens, first_token_seconds)
         if prefix is not None:
             self._check_prefix_cache(name, prefix, record)
         self._report.records.append(record)
         self._report.total_cost_usd += cost
         self._check_limits(name)
         return record
+
+    def _measure(
+        self,
+        record: StepRecord,
+        elapsed: float,
+        output_tokens: Optional[int],
+        first_token_seconds: Optional[float],
+    ) -> None:
+        """
+        Derive the throughput numbers the breakers compare against.
+
+        The important bit is the denominator. Wall-clock elapsed time for an
+        LLM call is queue + cold start + prefill + decode, and only the last
+        of those produces output tokens. So end-to-end tokens/second falls
+        whenever the *input* gets bigger, even though generation itself is
+        perfectly healthy -- which is exactly the "heavy reasoning prompt vs.
+        stalling endpoint" confusion this needs to avoid. Dividing by
+        decode-only time removes it.
+        """
+        if first_token_seconds is not None:
+            record.metadata["time_to_first_token"] = first_token_seconds
+        if output_tokens is None:
+            return
+
+        record.metadata["output_tokens"] = output_tokens
+        if elapsed > 0:
+            # Kept for reporting: this is the rate you "felt," overhead included.
+            record.metadata["tokens_per_second"] = output_tokens / elapsed
+
+        if first_token_seconds is not None:
+            generation_seconds = elapsed - first_token_seconds
+            basis = "decode"
+        elif self.prefill_grace_seconds:
+            generation_seconds = elapsed - self.prefill_grace_seconds
+            basis = "grace"
+        else:
+            generation_seconds = elapsed
+            basis = "e2e"
+
+        if generation_seconds <= 0:
+            # The whole step was spent before the first token appeared. There
+            # is no decode phase to rate, so say nothing rather than divide by
+            # ~0 and manufacture a spike.
+            return
+
+        record.metadata["throughput_basis"] = basis
+        record.metadata["generation_tokens_per_second"] = output_tokens / generation_seconds
 
     # this function will check if limits have been exceeded
     def _check_limits(self, last_step_name: str) -> None:
@@ -171,21 +246,123 @@ class Guardrail:
         """
         record = self._report.records[-1]
         self._step_time_history.setdefault(name, []).append(record.elapsed_seconds)
-        tps = record.metadata.get("tokens_per_second")
-        if tps is not None:
-            self._tps_history.setdefault(name, []).append(tps)
+        ttft = record.metadata.get("time_to_first_token")
+        if ttft is not None:
+            self._ttft_history.setdefault(name, []).append(ttft)
+        tps = record.metadata.get("generation_tokens_per_second")
+        if tps is not None and not self._throughput_is_noise(record):
+            # A sample too noisy to judge is also too noisy to become the
+            # yardstick the next call gets judged against.
+            basis = record.metadata["throughput_basis"]
+            self._tps_history.setdefault((name, basis), []).append(tps)
+
+    def _throughput_is_noise(self, record: StepRecord) -> bool:
+        """
+        Whether this sample's generation rate is too contaminated to judge.
+
+        Only end-to-end measurements get the token floor. When the caller
+        supplied first_token_seconds, prefill is already out of the
+        denominator, so a 3-token answer is a legitimate 3-token answer and
+        its rate is real. Applying the floor there would create a genuinely
+        dangerous blind spot: the worse a stall gets, the fewer tokens come
+        back, so a token floor silently stops catching exactly the failures
+        it most needs to catch.
+        """
+        if record.metadata.get("throughput_basis") != "e2e":
+            return False
+        return record.metadata.get("output_tokens", 0) < self.min_output_tokens
 
     def _check_velocity(self, name: str) -> Optional[str]:
         """
-        Dispatches to the throughput check when the caller supplied a token
-        count for this step, and to the weaker elapsed-time check when they
-        didn't -- non-LLM tool calls have no tokens to normalize by.
+        Runs the enabled breakers in order of how much they can prove, and
+        returns the first reason to stop (or None).
 
-        Returns a human-readable reason string if the breaker tripped, else None.
+        1. absolute tok/s floor -- needs no history, so it's the only one that
+           can catch a first call
+        2. time-to-first-token -- distinguishes "queueing / cold-starting"
+           from "generating slowly," which are different incidents
+        3. throughput ratio -- the main signal, when there's a usable rate
+        4. elapsed time -- the weak fallback, for steps with no tokens or a
+           rate too noisy to judge
         """
-        if self._report.records[-1].metadata.get("tokens_per_second") is not None:
+        record = self._report.records[-1]
+
+        reason = self._check_absolute_throughput(name)
+        if reason is not None:
+            return reason
+
+        reason = self._check_ttft(name)
+        if reason is not None:
+            return reason
+
+        usable_rate = (
+            record.metadata.get("generation_tokens_per_second") is not None
+            and not self._throughput_is_noise(record)
+        )
+        if usable_rate:
             return self._check_throughput(name)
         return self._check_step_time(name)
+
+    def _check_absolute_throughput(self, name: str) -> Optional[str]:
+        """
+        Trips below a flat tokens/second floor, no history required.
+
+        This is the answer to the ratio check's blind spot -- a step name
+        called once, or a stall that starts on call one, has no baseline to
+        be compared against. It's deliberately not a per-GPU expected-rate
+        table: this asserts only that nothing healthy generates at (say) 1
+        tok/s, which stays true across model sizes, quantizations and GPU
+        tiers in a way that a predicted *normal* rate never would.
+        """
+        if self.min_tokens_per_second is None:
+            return None
+        record = self._report.records[-1]
+        tps = record.metadata.get("generation_tokens_per_second")
+        if tps is None or record.elapsed_seconds < self.min_step_seconds:
+            return None
+        if tps >= self.min_tokens_per_second:
+            return None
+        return (
+            f"step '{name}' generated {record.metadata['output_tokens']} tokens at "
+            f"{tps:.2f} tok/s over {record.elapsed_seconds:.2f}s, under the absolute "
+            f"floor of {self.min_tokens_per_second} tok/s -- the endpoint is not "
+            f"meaningfully generating"
+        )
+
+    def _check_ttft(self, name: str) -> Optional[str]:
+        """
+        Trips when time-to-first-token balloons relative to this step name's
+        own average.
+
+        Separate from the throughput check on purpose, because it points at a
+        different problem. Throughput collapse means the endpoint is degraded.
+        TTFT collapse with healthy throughput means you're queueing, cold
+        starting, or paying for a prefill that grew -- the GPU is fine, you're
+        just paying to wait for it. On Serverless that's the cold-start bill
+        this whole library was written about, and it's invisible to any
+        end-to-end rate.
+        """
+        if self.max_ttft_multiplier is None:
+            return None
+        record = self._report.records[-1]
+        ttft = record.metadata.get("time_to_first_token")
+        if ttft is None or ttft < self.min_step_seconds:
+            return None
+        prior = self._ttft_history.get(name, [])
+        if not prior:
+            return None  # first measured call under this name -- baseline only
+        baseline = sum(prior) / len(prior)
+        if baseline <= 0:
+            return None
+        ratio = ttft / baseline
+        if ratio < self.max_ttft_multiplier:
+            return None
+        return (
+            f"step '{name}' waited {ttft:.2f}s for its first token, {ratio:.1f}x its own "
+            f"{baseline:.2f}s average over {len(prior)} prior call(s) "
+            f"(cap {self.max_ttft_multiplier}x) -- queueing or cold-starting, "
+            f"not generating slowly"
+        )
 
     def _check_throughput(self, name: str) -> Optional[str]:
         """
@@ -198,26 +375,33 @@ class Guardrail:
         20 tokens, took 20s" (stalled, 1 tok/s). Under GPU-second billing the
         second case is paying full freight for almost no real work -- that's
         the thing worth breaking the circuit over.
+
+        Compared only against samples measured the same way (see
+        throughput_basis in _measure): a decode-only rate and an end-to-end
+        rate are different units, and averaging them together would produce a
+        baseline that describes neither.
         """
         if self.min_throughput_ratio is None:
             return None
         current = self._report.records[-1]
-        if current.metadata.get("output_tokens", 0) < self.min_output_tokens:
-            return None  # too few tokens for tokens/second to mean anything
-        prior = self._tps_history.get(name, [])
+        if current.elapsed_seconds < self.min_step_seconds:
+            return None  # too cheap to be worth halting a run over
+        basis = current.metadata["throughput_basis"]
+        prior = self._tps_history.get((name, basis), [])
         if not prior:
             return None  # first tokened call for this name -- establishes the baseline
         baseline = sum(prior) / len(prior)
         if baseline <= 0:
             return None
-        tps = current.metadata["tokens_per_second"]
+        tps = current.metadata["generation_tokens_per_second"]
         ratio = tps / baseline
         if ratio >= self.min_throughput_ratio:
             return None
+        measured = {"decode": "decode-only", "grace": "prefill-adjusted", "e2e": "end-to-end"}[basis]
         return (
             f"step '{name}' generated {current.metadata['output_tokens']} tokens at "
-            f"{tps:.1f} tok/s, {ratio:.0%} of its own {baseline:.1f} tok/s average over "
-            f"{len(prior)} prior call(s) (floor {self.min_throughput_ratio:.0%})"
+            f"{tps:.1f} tok/s ({measured}), {ratio:.0%} of its own {baseline:.1f} tok/s "
+            f"average over {len(prior)} prior call(s) (floor {self.min_throughput_ratio:.0%})"
         )
 
     def _check_step_time(self, name: str) -> Optional[str]:
@@ -316,19 +500,29 @@ class Guardrail:
     # library exists to prevent.
 
     @staticmethod
-    def _extract_tokens(ctx: "_StepContext", tokens_from: Optional[Callable[[Any], int]], result: Any) -> None:
+    def _extract_telemetry(
+        ctx: "_StepContext",
+        result: Any,
+        tokens_from: Optional[Callable[[Any], int]],
+        ttft_from: Optional[Callable[[Any], float]],
+    ) -> None:
         """
-        Best-effort token extraction. Deliberately swallows extractor errors:
-        a malformed extractor must never be misread as a failure of the call
-        it was measuring (which would record a bogus failure streak and could
+        Best-effort extraction of token count and time-to-first-token from
+        fn's return value. Deliberately swallows extractor errors: a
+        malformed extractor must never be misread as a failure of the call it
+        was measuring (which would record a bogus failure streak and could
         trigger a fallback over what is really a telemetry bug).
         """
-        if tokens_from is None:
-            return
-        try:
-            ctx.output_tokens = tokens_from(result)
-        except Exception:
-            pass
+        if tokens_from is not None:
+            try:
+                ctx.output_tokens = tokens_from(result)
+            except Exception:
+                pass
+        if ttft_from is not None:
+            try:
+                ctx.first_token_seconds = ttft_from(result)
+            except Exception:
+                pass
 
     def _invoke_fallback(
         self,
@@ -339,12 +533,13 @@ class Guardrail:
         kwargs: dict,
         failed_attempts: Optional[int] = None,
         tokens_from: Optional[Callable[[Any], int]] = None,
+        ttft_from: Optional[Callable[[Any], float]] = None,
     ) -> Any:
         fb_name = fallback_name or f"{name}:fallback"
         ctx = self.step(fb_name)
         with ctx:
             result = fallback(*args, **kwargs)
-            self._extract_tokens(ctx, tokens_from, result)
+            self._extract_telemetry(ctx, result, tokens_from, ttft_from)
         ctx.record.metadata["downgraded_from"] = name
         if failed_attempts is not None:
             ctx.record.metadata["failed_attempts"] = failed_attempts
@@ -359,6 +554,7 @@ class Guardrail:
         threshold: int = 1,
         fallback_name: Optional[str] = None,
         tokens_from: Optional[Callable[[Any], int]] = None,
+        ttft_from: Optional[Callable[[Any], float]] = None,
         **kwargs: Any,
     ) -> Any:
         """
@@ -374,22 +570,25 @@ class Guardrail:
         would collide with fn's own kwargs -- use guardrail.step()
         directly if you need that level of control.
 
-        tokens_from is how the throughput breaker gets its token count from
-        this layer, since the caller never sees the step context here. It's
-        applied to fn's (or the fallback's) return value, e.g.
-        tokens_from=lambda r: r.usage.completion_tokens.
+        tokens_from / ttft_from are how the velocity breakers get their
+        numbers from this layer, since the caller never sees the step context
+        here. Both are applied to fn's (or the fallback's) return value, e.g.
+        tokens_from=lambda r: r.usage.completion_tokens. Supplying ttft_from
+        is what upgrades the throughput check from end-to-end to decode-only,
+        so it stops confusing a long prompt with a slow endpoint.
         """
         if fallback is not None and self.should_downgrade(name, threshold):
             # Already over threshold for this name -- don't pay for fn again.
             return self._invoke_fallback(
-                name, fallback, fallback_name, args, kwargs, tokens_from=tokens_from
+                name, fallback, fallback_name, args, kwargs,
+                tokens_from=tokens_from, ttft_from=ttft_from,
             )
 
         ctx = self.step(name)
         try:
             with ctx:
                 result = fn(*args, **kwargs)
-                self._extract_tokens(ctx, tokens_from, result)
+                self._extract_telemetry(ctx, result, tokens_from, ttft_from)
         except BudgetExceededError:
             raise  # budget's gone -- don't spend more on a fallback
         except Exception:
@@ -398,7 +597,7 @@ class Guardrail:
                 raise
             return self._invoke_fallback(
                 name, fallback, fallback_name, args, kwargs,
-                failed_attempts=count, tokens_from=tokens_from,
+                failed_attempts=count, tokens_from=tokens_from, ttft_from=ttft_from,
             )
         else:
             self.reset_failure_streak(name)
@@ -411,6 +610,7 @@ class Guardrail:
         threshold: int = 1,
         fallback_name: Optional[str] = None,
         tokens_from: Optional[Callable[[Any], int]] = None,
+        ttft_from: Optional[Callable[[Any], float]] = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Decorator form of call(): @guardrail.guarded("llm_call", fallback=cheaper_fn)"""
 
@@ -425,6 +625,7 @@ class Guardrail:
                     threshold=threshold,
                     fallback_name=fallback_name,
                     tokens_from=tokens_from,
+                    ttft_from=ttft_from,
                     **kwargs,
                 )
 
@@ -445,13 +646,24 @@ class _StepContext:
     """
     Context manager returned by Guardrail.step().
 
-    Usage note: output token count isn't known until *after* the call
-    returns, so it can't be a step() argument -- set it on the context
-    object inside the block and __exit__ picks it up:
+    Usage note: token count and time-to-first-token aren't known until
+    *after* the call runs, so they can't be step() arguments -- set them on
+    the context object inside the block and __exit__ picks them up:
 
         with guardrail.step("llm_call") as ctx:
             response = call_llm(prompt)
             ctx.output_tokens = response.usage.completion_tokens
+
+    If you're streaming, timing the first chunk costs one line and is worth
+    it -- it's what lets the guardrail measure decode speed on its own
+    instead of averaging it together with prefill:
+
+        with guardrail.step("llm_call") as ctx:
+            for i, chunk in enumerate(stream(prompt)):
+                if i == 0:
+                    ctx.mark_first_token()
+                ...
+            ctx.output_tokens = n
     """
 
     def __init__(
@@ -474,6 +686,31 @@ class _StepContext:
         # no throughput data for this step -- the guardrail then falls back to
         # the weaker elapsed-time check.
         self.output_tokens: Optional[int] = None
+        # Seconds from step start to the first output token. Set it directly,
+        # or call mark_first_token() and let the context do the arithmetic.
+        # None means prefill and decode can't be separated for this step.
+        self.first_token_seconds: Optional[float] = None
+
+    def add_cost_context(self, **cost_kwargs) -> None:
+        """
+        Add arguments for the cost function that only become known once the
+        call has run -- RunPod's server-side executionTime, say, which is a
+        better basis than wall clock because it excludes your network round
+        trip. Merged into whatever was passed to step().
+        """
+        self._cost_kwargs.update(cost_kwargs)
+
+    def mark_first_token(self) -> float:
+        """
+        Stamp time-to-first-token as "right now."
+
+        Call it when the first streamed chunk arrives. Everything before this
+        point is queue, cold start and prefill -- none of which produces
+        output tokens -- so splitting there is what lets the guardrail rate
+        generation speed on its own.
+        """
+        self.first_token_seconds = time.monotonic() - self._start
+        return self.first_token_seconds
 
     def __enter__(self):
         self._start = time.monotonic()
@@ -488,6 +725,7 @@ class _StepContext:
             elapsed,
             self._cost_kwargs,
             output_tokens=self.output_tokens,
+            first_token_seconds=self.first_token_seconds,
             prefix=self._prefix,
         )
         return False  # never swallow exceptions from the wrapped code

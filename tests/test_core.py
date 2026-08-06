@@ -241,20 +241,26 @@ def test_throughput_breaker_can_be_the_only_limit():
 
 
 def test_throughput_first_tokened_call_never_trips():
-    guardrail = Guardrail(max_steps=10, min_throughput_ratio=0.99, min_output_tokens=1)
+    guardrail = Guardrail(
+        max_steps=10, min_throughput_ratio=0.99, min_output_tokens=1, min_step_seconds=0.01,
+    )
     _tokened_step(guardrail, "llm", 20, sleep_for=0.05)
     assert not guardrail.is_capped()
 
 
 def test_throughput_ignores_tiny_token_counts():
-    guardrail = Guardrail(max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20)
+    guardrail = Guardrail(
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20, min_step_seconds=0.01,
+    )
     _tokened_step(guardrail, "llm", 5000)
     _tokened_step(guardrail, "llm", 5, sleep_for=0.05)  # below min_output_tokens
     assert not guardrail.is_capped()
 
 
 def test_throughput_collapse_trips():
-    guardrail = Guardrail(max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20)
+    guardrail = Guardrail(
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20, min_step_seconds=0.01,
+    )
     _tokened_step(guardrail, "llm", 5000)
     with pytest.raises(BudgetExceededError) as exc_info:
         _tokened_step(guardrail, "llm", 25, sleep_for=0.05)
@@ -269,7 +275,9 @@ def test_slow_but_healthy_step_does_not_trip():
     in wall-clock time but generates proportionally more tokens is healthy.
     A raw elapsed-time breaker would false-positive here.
     """
-    guardrail = Guardrail(max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20)
+    guardrail = Guardrail(
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20, min_step_seconds=0.01,
+    )
     _tokened_step(guardrail, "llm", 100, sleep_for=0.02)
     _tokened_step(guardrail, "llm", 100, sleep_for=0.02)
     # 10x the tokens over ~10x the time -- same tok/s, just a bigger response.
@@ -279,18 +287,20 @@ def test_slow_but_healthy_step_does_not_trip():
 
 def test_collapsed_sample_does_not_enter_baseline():
     guardrail = Guardrail(
-        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20, on_exceed="degrade",
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20,
+        min_step_seconds=0.01, on_exceed="degrade",
     )
     _tokened_step(guardrail, "llm", 5000)
-    baseline_before = list(guardrail._tps_history["llm"])
+    baseline_before = list(guardrail._tps_history[("llm", "e2e")])
     _tokened_step(guardrail, "llm", 25, sleep_for=0.05)  # collapses, doesn't raise
     assert guardrail.is_capped()
-    assert guardrail._tps_history["llm"] == baseline_before
+    assert guardrail._tps_history[("llm", "e2e")] == baseline_before
 
 
 def test_throughput_respects_degrade_mode():
     guardrail = Guardrail(
-        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20, on_exceed="degrade",
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20,
+        min_step_seconds=0.01, on_exceed="degrade",
     )
     _tokened_step(guardrail, "llm", 5000)
     _tokened_step(guardrail, "llm", 25, sleep_for=0.05)  # does not raise
@@ -337,7 +347,8 @@ def test_step_time_ignores_tiny_absolute_times():
 
 def test_report_exposes_velocity_trips_and_summary():
     guardrail = Guardrail(
-        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20, on_exceed="degrade",
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20,
+        min_step_seconds=0.01, on_exceed="degrade",
     )
     _tokened_step(guardrail, "llm", 5000)
     _tokened_step(guardrail, "llm", 25, sleep_for=0.05)
@@ -426,3 +437,228 @@ def test_prefix_tracked_independently_per_step_name():
     with guardrail.step("executor", prefix="shared prefix"):
         pass  # different name -- no baseline yet for "executor", not a change
     assert guardrail.report().prefix_cache_misses == []
+
+
+# -- decode-only throughput (prefill separated out) --------------------
+#
+# The confound these cover: wall-clock elapsed for an LLM call is
+# queue + cold start + prefill + decode, and only decode emits tokens. So
+# end-to-end tok/s drops whenever the *input* grows, even when generation
+# is perfectly healthy. Supplying first_token_seconds removes prefill from
+# the denominator and the confusion with it.
+
+
+def _decode_step(guardrail, name, tokens, ttft, decode_seconds):
+    with guardrail.step(name) as ctx:
+        time.sleep(ttft)
+        ctx.mark_first_token()
+        time.sleep(decode_seconds)
+        ctx.output_tokens = tokens
+
+
+def test_mark_first_token_records_ttft_and_decode_rate():
+    guardrail = Guardrail(max_steps=10)
+    _decode_step(guardrail, "llm", 100, ttft=0.05, decode_seconds=0.05)
+    md = guardrail.report().records[-1].metadata
+    assert md["throughput_basis"] == "decode"
+    assert 0.03 < md["time_to_first_token"] < 0.15
+    # Decode rate must exceed the end-to-end rate: same tokens, smaller denominator.
+    assert md["generation_tokens_per_second"] > md["tokens_per_second"]
+
+
+def test_heavy_prefill_does_not_look_like_a_stall():
+    """
+    The reasoning-vs-stalling regression test. A step whose prompt got much
+    bigger spends far longer before the first token but generates at a normal
+    rate once it starts. End-to-end tok/s calls that a collapse; decode-only
+    tok/s correctly calls it healthy.
+    """
+    guardrail = Guardrail(
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=1, min_step_seconds=0.01,
+    )
+    _decode_step(guardrail, "reason", 100, ttft=0.02, decode_seconds=0.05)
+    _decode_step(guardrail, "reason", 100, ttft=0.02, decode_seconds=0.05)
+    # Same generation speed, 10x the prefill -- a much longer step, still healthy.
+    _decode_step(guardrail, "reason", 100, ttft=0.30, decode_seconds=0.05)
+    assert not guardrail.is_capped()
+
+    # ...and end-to-end throughput on the identical workload is fooled by it.
+    naive = Guardrail(
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=1, min_step_seconds=0.01,
+    )
+    _tokened_step(naive, "reason", 100, sleep_for=0.07)
+    _tokened_step(naive, "reason", 100, sleep_for=0.07)
+    with pytest.raises(BudgetExceededError):
+        _tokened_step(naive, "reason", 100, sleep_for=0.35)
+
+
+def test_decode_and_e2e_baselines_do_not_mix():
+    """Different denominators are different units; averaging them would give a
+    baseline that describes neither measurement."""
+    guardrail = Guardrail(
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=1, min_step_seconds=0.01,
+    )
+    _decode_step(guardrail, "llm", 100, ttft=0.02, decode_seconds=0.05)
+    _tokened_step(guardrail, "llm", 100, sleep_for=0.05)
+    assert ("llm", "decode") in guardrail._tps_history
+    assert ("llm", "e2e") in guardrail._tps_history
+    assert not guardrail.is_capped()
+
+
+def test_prefill_grace_adjusts_the_denominator():
+    guardrail = Guardrail(max_steps=10, prefill_grace_seconds=0.03)
+    _tokened_step(guardrail, "llm", 100, sleep_for=0.06)
+    md = guardrail.report().records[-1].metadata
+    assert md["throughput_basis"] == "grace"
+    assert md["generation_tokens_per_second"] > md["tokens_per_second"]
+
+
+def test_step_that_is_all_prefill_reports_no_generation_rate():
+    """If the first token never arrives there's no decode phase to rate --
+    say nothing rather than divide by ~0 and manufacture a spike."""
+    guardrail = Guardrail(max_steps=10, prefill_grace_seconds=10.0)
+    _tokened_step(guardrail, "llm", 100, sleep_for=0.02)
+    md = guardrail.report().records[-1].metadata
+    assert "generation_tokens_per_second" not in md
+    assert not guardrail.is_capped()
+
+
+# -- time-to-first-token breaker (queueing / cold starts) --------------
+
+
+def test_ttft_breaker_off_by_default():
+    guardrail = Guardrail(max_steps=10)
+    _decode_step(guardrail, "llm", 100, ttft=0.01, decode_seconds=0.01)
+    _decode_step(guardrail, "llm", 100, ttft=0.40, decode_seconds=0.01)
+    assert not guardrail.is_capped()
+
+
+def test_ttft_blowup_trips_and_names_the_right_cause():
+    """Healthy generation, ballooning wait -- a queue or a cold start, not a
+    degraded endpoint. The distinction is the point of a separate breaker."""
+    guardrail = Guardrail(max_steps=10, max_ttft_multiplier=4.0, min_step_seconds=0.01)
+    _decode_step(guardrail, "llm", 100, ttft=0.02, decode_seconds=0.02)
+    _decode_step(guardrail, "llm", 100, ttft=0.02, decode_seconds=0.02)
+    with pytest.raises(BudgetExceededError) as exc_info:
+        _decode_step(guardrail, "llm", 100, ttft=0.30, decode_seconds=0.02)
+    message = str(exc_info.value)
+    assert "first token" in message
+    assert "cold-starting" in message
+
+
+def test_ttft_first_call_never_trips():
+    guardrail = Guardrail(max_steps=10, max_ttft_multiplier=1.01, min_step_seconds=0.01)
+    _decode_step(guardrail, "llm", 100, ttft=0.05, decode_seconds=0.01)
+    assert not guardrail.is_capped()
+
+
+# -- absolute tokens/second floor (works without any history) ----------
+
+
+def test_absolute_floor_can_trip_on_a_first_call():
+    """The ratio check needs a baseline, so a step name called once is
+    unprotected by it. A flat floor covers that -- it only asserts that
+    nothing healthy runs this slow, which holds across GPUs and model sizes."""
+    guardrail = Guardrail(max_steps=10, min_tokens_per_second=5.0, min_step_seconds=0.01)
+    with pytest.raises(BudgetExceededError) as exc_info:
+        _tokened_step(guardrail, "llm", 1, sleep_for=0.3)  # ~3 tok/s
+    assert "absolute floor" in str(exc_info.value)
+
+
+def test_absolute_floor_ignores_cheap_steps():
+    guardrail = Guardrail(max_steps=10, min_tokens_per_second=5.0, min_step_seconds=1.0)
+    _tokened_step(guardrail, "llm", 1, sleep_for=0.3)
+    assert not guardrail.is_capped()
+
+
+def test_absolute_floor_catches_the_token_floors_blind_spot():
+    """
+    A hard stall returns *fewer* tokens the worse it gets, so a token-count
+    noise floor stops catching exactly the failures that matter most. The
+    absolute rate floor has no such hole.
+    """
+    settings = dict(max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20,
+                    min_step_seconds=0.01)
+    ratio_only = Guardrail(**settings)
+    _tokened_step(ratio_only, "llm", 5000)
+    _tokened_step(ratio_only, "llm", 2, sleep_for=0.3)  # ~7 tok/s, under the token floor
+    assert not ratio_only.is_capped()  # the blind spot
+
+    with_floor = Guardrail(min_tokens_per_second=10.0, **settings)
+    _tokened_step(with_floor, "llm", 5000)
+    with pytest.raises(BudgetExceededError):
+        _tokened_step(with_floor, "llm", 2, sleep_for=0.3)
+
+
+def test_noisy_sample_falls_back_to_the_time_check():
+    """A rate too noisy to judge isn't a free pass -- elapsed time is still
+    something, so the weak check takes over rather than nothing running."""
+    guardrail = Guardrail(
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20,
+        max_step_time_multiplier=3.0, min_step_seconds=0.01,
+    )
+    _tokened_step(guardrail, "llm", 100, sleep_for=0.02)
+    _tokened_step(guardrail, "llm", 100, sleep_for=0.02)
+    with pytest.raises(BudgetExceededError) as exc_info:
+        _tokened_step(guardrail, "llm", 3, sleep_for=0.3)  # too few tokens to rate
+    assert "its own" in str(exc_info.value)
+
+
+def test_noisy_sample_does_not_enter_the_baseline():
+    guardrail = Guardrail(
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=20, min_step_seconds=0.01,
+    )
+    _tokened_step(guardrail, "llm", 500, sleep_for=0.02)
+    before = list(guardrail._tps_history[("llm", "e2e")])
+    _tokened_step(guardrail, "llm", 2, sleep_for=0.02)
+    assert guardrail._tps_history[("llm", "e2e")] == before
+
+
+def test_cheap_steps_never_trip_the_throughput_check():
+    """Under GPU-second billing a 20ms step cost nothing; halting a run over
+    its ratio is a false positive however bad the ratio looks."""
+    guardrail = Guardrail(
+        max_steps=10, min_throughput_ratio=0.3, min_output_tokens=1, min_step_seconds=0.25,
+    )
+    _tokened_step(guardrail, "llm", 10000, sleep_for=0.01)
+    _tokened_step(guardrail, "llm", 1, sleep_for=0.02)
+    assert not guardrail.is_capped()
+
+
+def test_call_ttft_from_populates_decode_basis():
+    guardrail = Guardrail(max_steps=10)
+    guardrail.call(
+        "llm",
+        lambda: {"tokens": 128, "ttft": 0.4},
+        tokens_from=lambda r: r["tokens"],
+        ttft_from=lambda r: r["ttft"],
+    )
+    md = guardrail.report().records[-1].metadata
+    assert md["time_to_first_token"] == 0.4
+    # elapsed here is ~0, so ttft exceeds it and there's no decode window to rate
+    assert "generation_tokens_per_second" not in md
+
+
+def test_summary_reports_decode_rate_and_ttft():
+    guardrail = Guardrail(max_steps=10)
+    _decode_step(guardrail, "llm", 100, ttft=0.05, decode_seconds=0.05)
+    summary = guardrail.report().summary()
+    assert "to first token" in summary
+    assert "generating" in summary
+
+
+def test_add_cost_context_reaches_the_cost_fn():
+    """Timings you only learn after the call (RunPod's executionTime) still
+    need to reach the cost function."""
+    seen = {}
+
+    def cost_fn(elapsed, **kwargs):
+        seen.update(kwargs)
+        return kwargs.get("execution_seconds", elapsed) * 0.001
+
+    guardrail = Guardrail(max_steps=10, cost_fn=cost_fn)
+    with guardrail.step("llm", gpu_type="A100") as ctx:
+        ctx.add_cost_context(execution_seconds=2.0)
+
+    assert seen == {"gpu_type": "A100", "execution_seconds": 2.0}
+    assert guardrail.report().records[-1].cost_usd == 0.002

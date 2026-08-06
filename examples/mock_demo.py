@@ -51,6 +51,27 @@ def simulated_generation(tokens: int, seconds: float) -> dict:
     return {"output_tokens": tokens}
 
 
+# (label, prefill_seconds, tokens, decode_seconds). Two steps that look
+# identical from the outside -- both ~0.45s, both far slower than the
+# baseline -- but only one of them is a problem.
+REASONING_WORKLOAD = [
+    ("normal", 0.04, 100, 0.06),
+    ("normal", 0.04, 100, 0.06),
+    ("heavy prompt", 0.35, 100, 0.06),   # long prefill, generates at full speed
+    ("degraded endpoint", 0.04, 12, 0.40),  # starts fine, then crawls
+]
+
+
+def simulated_stream(prefill_seconds: float, tokens: int, decode_seconds: float, ctx) -> int:
+    """Stands in for a streaming LLM call. The only line that matters here is
+    ctx.mark_first_token() -- one call, and the guardrail can tell prefill
+    time apart from generation time."""
+    time.sleep(prefill_seconds)   # queue + cold start + prefill: no tokens yet
+    ctx.mark_first_token()
+    time.sleep(decode_seconds)    # actually generating
+    return tokens
+
+
 # The static prompt prefix vLLM would cache. V2 differs by one tool entry --
 # enough to bust the cache and force a full prefix recompute on the GPU.
 SYSTEM_PROMPT_V1 = "You are a helpful assistant. Tools: [search, calculator]"
@@ -160,6 +181,64 @@ def run_throughput_breaker() -> None:
     )
 
 
+def run_end_to_end_throughput() -> None:
+    """BEFORE: throughput measured end-to-end. Better than raw time, but the
+    denominator still includes prefill, so a bigger prompt reads as a slowdown."""
+    print("=== BEFORE: throughput measured end-to-end (prefill included) ===")
+    guardrail = Guardrail(max_steps=30, min_throughput_ratio=0.3, min_output_tokens=10)
+    try:
+        for label, prefill, tokens, decode in REASONING_WORKLOAD:
+            with guardrail.step("reason") as ctx:
+                time.sleep(prefill + decode)
+                ctx.output_tokens = tokens
+            print(f"  {label:<20} {tokens} tokens in {prefill + decode:.2f}s -- ok")
+    except BudgetExceededError as e:
+        print(f"  {label:<20} STOPPED -- {e}")
+    print(
+        "\n^ False positive: the heavy-prompt step generated at completely\n"
+        "  normal speed. All it did was spend longer thinking before it\n"
+        "  started -- and the run never reached the endpoint that was\n"
+        "  actually degraded.\n"
+    )
+
+
+def run_decode_throughput() -> None:
+    """AFTER: same workload, one extra line (ctx.mark_first_token()). Prefill
+    leaves the denominator, so slow-to-start and slow-to-generate separate."""
+    print("=== AFTER: throughput measured over decode only ===")
+    guardrail = Guardrail(max_steps=30, min_throughput_ratio=0.3, min_output_tokens=10)
+    try:
+        for label, prefill, tokens, decode in REASONING_WORKLOAD:
+            with guardrail.step("reason") as ctx:
+                ctx.output_tokens = simulated_stream(prefill, tokens, decode, ctx)
+            print(f"  {label:<20} {tokens} tokens in {prefill + decode:.2f}s -- ok")
+    except BudgetExceededError as e:
+        print(f"  {label:<20} STOPPED -- {e}")
+    print(f"\n{guardrail.report().summary()}")
+    print(
+        "\n^ Correct: the heavy-prompt step passed (slow to start, normal once\n"
+        "  generating) and the breaker fired on the endpoint that had actually\n"
+        "  degraded. Same two 0.45s steps, opposite verdicts.\n"
+    )
+
+
+def run_cold_start_detector() -> None:
+    """The other half of the split: generation speed is fine, the wait to get
+    started isn't. On Serverless that's a queue or a cold start -- a different
+    incident with a different fix, and invisible to any end-to-end rate."""
+    print("=== TTFT BREAKER: healthy generation, ballooning wait ===")
+    guardrail = Guardrail(max_steps=30, max_ttft_multiplier=4.0, min_step_seconds=0.1)
+    waits = [0.05, 0.05, 0.05, 0.60]  # last one: worker went cold
+    try:
+        for i, prefill in enumerate(waits):
+            with guardrail.step("llm_call") as ctx:
+                ctx.output_tokens = simulated_stream(prefill, 100, 0.06, ctx)
+            print(f"  call {i}: {prefill:.2f}s to first token, then 100 tokens -- ok")
+    except BudgetExceededError as e:
+        print(f"  call {i}: STOPPED -- {e}")
+    print(f"\n{guardrail.report().summary()}\n")
+
+
 def run_prefix_cache_detector(n_steps: int = 5) -> None:
     """Shows a mid-run tool-schema change getting flagged as a likely vLLM
     prefix-cache miss -- the code path looks unchanged, but the GPU has to
@@ -183,4 +262,7 @@ if __name__ == "__main__":
     run_guarded_call()
     run_naive_time_breaker()
     run_throughput_breaker()
+    run_end_to_end_throughput()
+    run_decode_throughput()
+    run_cold_start_detector()
     run_prefix_cache_detector()

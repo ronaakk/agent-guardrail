@@ -49,10 +49,22 @@ class RunReport:
                     note += f" after {r.metadata['failed_attempts']} failed attempt(s)"
                 lines.append(note)
             if "tokens_per_second" in r.metadata:
-                lines.append(
+                note = (
                     f"  {r.metadata['tokens_per_second']:.1f} tok/s "
                     f"({r.metadata['output_tokens']} tokens)"
                 )
+                # When prefill was separated out, show the decode rate too --
+                # that's the number the breaker actually judged, and it can be
+                # far higher than the end-to-end rate on a long prompt.
+                if r.metadata.get("throughput_basis") in ("decode", "grace"):
+                    note += (
+                        f", {r.metadata['generation_tokens_per_second']:.1f} tok/s generating"
+                    )
+                if "time_to_first_token" in r.metadata:
+                    note += f", {r.metadata['time_to_first_token']:.2f}s to first token"
+                lines.append(note)
+            elif "time_to_first_token" in r.metadata:
+                lines.append(f"  {r.metadata['time_to_first_token']:.2f}s to first token")
             if r.metadata.get("prefix_changed"):
                 lines.append(
                     f"  ⚠ prefix changed since last '{r.name}' call -- expect a cache miss"

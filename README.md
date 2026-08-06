@@ -26,8 +26,9 @@ python examples/mock_demo.py
 That's it, no keys and no GPU spend. It runs each guard against a
 before/after pair you can eyeball in a few seconds: an unbounded loop vs.
 a capped one, hand-wired retry bookkeeping vs. `guardrail.call()`, a
-time-only breaker vs. the throughput breaker, and prefix-cache drift
-detection.
+time-only breaker vs. the throughput breaker, end-to-end throughput vs.
+decode-only throughput (a heavy prompt vs. a stalling endpoint), a
+cold-start detector, and prefix-cache drift detection.
 
 ```python
 from agent_guardrail import Guardrail, BudgetExceededError
@@ -82,9 +83,36 @@ Before you point this at a real endpoint:
 
 This wraps real calls to a deployed Serverless endpoint and prices each
 step by actual GPU-seconds elapsed rather than tokens, using
-`runpod_gpu_second_cost_fn`. The rate table in `cost.py` is a dated
-snapshot, confirm current numbers at runpod.io/pricing before relying on
-it for real budget decisions.
+`runpod_gpu_second_cost_fn`.
+
+### What the cost model does and doesn't know
+
+A cost guardrail that quietly mis-prices is worse than no guardrail, so
+`cost.py` is explicit about its own limits:
+
+- **The rate table is a hand-entered snapshot**, stamped with
+  `RATES_VERIFIED_ON`. If that date looks old, it is. Override with
+  `rate_table=` or `RUNPOD_USD_PER_SECOND` — your real number from your
+  own console beats anything this repo ships.
+- **An unknown GPU type raises** rather than falling back to some other
+  GPU's rate. A silent fallback can be wrong by 5-10x and fails in the
+  worst direction: the cap reads fine while real spend runs away.
+- **Billed time ≠ your request's wall-clock time.** Serverless bills
+  worker uptime, which includes container init on a cold start and the
+  **idle-timeout window after your request returns**. A
+  `with guardrail.step(...)` block sees neither.
+  `estimate_idle_cost(60)` prices that trailing window so it's visible
+  instead of just missing — with a 60s idle timeout it can dwarf a
+  two-second request, and an agent firing bursts spaced just past the
+  timeout pays it every time.
+- **Queue time isn't billed to you**, but RunPod's `delayTime` bundles
+  queue wait together with cold-start init, which is. The adapter
+  (`call_endpoint_timed`) returns `executionTime` and `delayTime` raw and
+  refuses to guess the split; `runpod_gpu_second_cost_fn` takes them as
+  separate arguments so the assumption stays yours and stays visible.
+
+`describe_rates()` prints exactly what a run priced against, so it can go
+in a log instead of staying implicit.
 
 ## The smart-retry hook
 
@@ -165,6 +193,82 @@ time-only breaker false-positives on a large healthy response and never
 reaches the real failure; the throughput breaker passes that step and
 catches the actual collapse.
 
+### Telling heavy reasoning apart from a stalling endpoint
+
+Tokens per second over the *whole* step still has one confound worth
+naming. Wall-clock elapsed for an LLM call is queue + cold start +
+prefill + decode, and only the last of those emits tokens. So end-to-end
+tok/s falls whenever the **input** grows, even when generation is
+perfectly healthy — which means a math-heavy prompt with a long prefill
+reads exactly like a degraded endpoint.
+
+The fix isn't a cleverer threshold, it's a better denominator. If you're
+streaming, mark the first token and prefill leaves the measurement:
+
+```python
+with guardrail.step("reason") as ctx:
+    for i, chunk in enumerate(stream(prompt)):
+        if i == 0:
+            ctx.mark_first_token()   # everything before this produced no tokens
+        ...
+    ctx.output_tokens = n
+```
+
+That one line splits a single ambiguous number into two independent
+diagnoses:
+
+| | slow to start | slow to generate | diagnosis |
+|---|---|---|---|
+| heavy prompt / big prefill | yes | no | healthy, just thinking |
+| queue backup or cold start | yes | no | you're paying to wait — `max_ttft_multiplier` |
+| degraded endpoint | no | yes | real stall — `min_throughput_ratio` |
+
+`max_ttft_multiplier` breaks on the second row. On Serverless that's the
+cold-start bill this library was written about, and it is invisible to
+any end-to-end rate — generation looks fine, because it is fine.
+
+`run_end_to_end_throughput()` and `run_decode_throughput()` in the demo
+run the identical workload both ways. Two steps that both take ~0.45s and
+are both ~4x slower than baseline get opposite verdicts, correctly.
+
+If you can't stream, `prefill_grace_seconds=0.4` subtracts a fixed
+estimate instead. Cruder — a wrong constant skews every number — but
+better than folding prefill in at full weight. Decode-basis and
+end-to-end samples are kept in separate baselines and never averaged
+together, since they aren't the same unit.
+
+### The floors, and why one of them isn't a token count
+
+Two noise floors, both adjustable, neither pretending to be universal:
+
+- `min_step_seconds` (default 0.25) gates **every** breaker. Under
+  GPU-second billing a 20ms step cost nothing, so halting a run over its
+  ratio is a false positive however bad the ratio looks.
+- `min_output_tokens` (default 20) applies **only** to end-to-end
+  measurements, where fixed overhead swamps a short response. Once you
+  supply `mark_first_token()` the confound is gone and the floor is
+  skipped — deliberately, because a token floor has a nasty property: the
+  worse a stall gets the fewer tokens come back, so it stops catching
+  exactly the failures that matter most.
+
+That blind spot is what `min_tokens_per_second` closes:
+
+```python
+guardrail = Guardrail(max_cost_usd=0.50, min_throughput_ratio=0.3,
+                      min_tokens_per_second=2.0)
+```
+
+An absolute floor needs no history, so unlike the ratio check it can fire
+on a step name's very first call. It's safe to hardcode where an expected
+tok/s-per-GPU table wouldn't be, because it claims much less: not "this
+GPU should do 90 tok/s" (which depends on model size, quantization, batch
+size and sequence length) but "nothing that is working runs at 2 tok/s,"
+which holds across all of them. Set it well below anything healthy —
+it's a smoke alarm, not a performance target.
+
+A sample too noisy to judge falls through to the elapsed-time check
+rather than escaping unmeasured, and never enters a baseline.
+
 ## Prefix-cache drift detection
 
 vLLM and similar servers do Automatic Prefix Caching: a byte-identical
@@ -197,13 +301,28 @@ doesn't retain every system prompt in memory.
   RunPod key.
 - **The RunPod cold-start detection is a heuristic**, not ground truth —
   RunPod's API doesn't expose a clean cold-start flag.
-- **The throughput breaker needs repetition to work.** It compares a step
-  against its own history, so the first call under a step name can't trip,
-  and a step name called exactly once is never protected by it — the flat
-  `max_cost_usd` / `max_steps` caps are what cover that case. It also
-  doesn't split prefill from decode; time-to-first-token vs. inter-token
-  latency would be the serving-grade version of this metric and isn't
-  built.
+- **The ratio breakers need repetition to work.** They compare a step
+  against its own history, so the first call under a step name can't trip
+  one, and a step name called exactly once is never protected by them.
+  `min_tokens_per_second` and the flat `max_cost_usd` / `max_steps` caps
+  are what cover that case.
+- **Prefill/decode separation depends on you supplying it.** Without
+  `mark_first_token()` (or `prefill_grace_seconds`) the measurement is
+  end-to-end and still confounds a long prompt with a slow endpoint. The
+  library can't infer TTFT from a non-streaming response. Within decode
+  it also treats generation as one flat rate — per-token inter-token
+  latency, the fully serving-grade version, isn't built.
+- **Baselines are unbounded per-name lists** for the life of one run, and
+  a plain mean with no windowing or variance test. Fine at agent-loop
+  scale; not built for thousand-iteration runs or for adapting to a
+  baseline that legitimately shifts mid-run.
+- **Cost estimates cover the request, not the whole bill.** Idle-timeout
+  and cold-start seconds are billed by RunPod and are outside any step's
+  scope; `estimate_idle_cost` makes that gap visible but nothing deducts
+  it automatically, because the library doesn't know your endpoint config
+  or traffic pattern. `max_cost_usd` is a client-side estimate that stops
+  your loop, not an enforced limit at RunPod — set an account spend limit
+  too.
 - **Prefix drift detection is detection only**, and it's byte-equality on
   a hash — it tells you the prefix changed, not how much or why.
 
