@@ -218,7 +218,7 @@ That one line splits a single ambiguous number into two independent
 diagnoses:
 
 | | slow to start | slow to generate | diagnosis |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | heavy prompt / big prefill | yes | no | healthy, just thinking |
 | queue backup or cold start | yes | no | you're paying to wait — `max_ttft_multiplier` |
 | degraded endpoint | no | yes | real stall — `min_throughput_ratio` |
