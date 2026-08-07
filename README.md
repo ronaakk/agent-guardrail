@@ -9,6 +9,19 @@ that's what actually gets billed on self-hosted / GPU-second infrastructure
 runaway agent loops actually burn money: cold starts, retries on the same
 expensive step, and loops that just don't know when to stop.
 
+> Measured on a real endpoint (Qwen2.5-7B, RunPod Serverless, 24GB tier):
+> a draft → critique → revise loop ran 10 iterations for **$0.02451**
+> across 129 GPU-seconds. **The answer stopped materially changing at
+> iteration 4** — everything after that cost **66% of the run** and moved
+> under 3% of the text. The guarded run stopped at 3 iterations for
+> $0.00869 and produced an answer of the same length.
+>
+> Reproduce it free, no GPU or API key: `python examples/runaway_loop_demo.py`
+
+Per-iteration cost is flat, because every round rents the GPU for the same
+wall-clock time. Value per iteration is not flat. Nothing in a token count
+shows you that gap.
+
 This works with zero setup in mock mode. The RunPod integration is optional.
 
 ## Quickstart (no API key, no account, no real spend)
@@ -53,12 +66,12 @@ would be the exact problem this library exists to prevent, so real mode is
 opt-in and requires credentials you supply yourself.
 
 ```bash
-pip install "git+https://github.com/ronaakk/agent-guardrail.git#egg=agent-guardrail[runpod]"
+pip install "git+https://github.com/ronaakk/agent-guardrail.git#egg=agent-guardrail[openai]"
 
 export RUNPOD_API_KEY=...        # your key, from runpod.io/console/user/settings
 export RUNPOD_ENDPOINT_ID=...    # your deployed Serverless endpoint
 
-python examples/runpod_demo.py
+python examples/agent_loop_demo.py --runpod
 ```
 
 Nothing runs against RunPod until both variables are set — the examples
@@ -69,11 +82,10 @@ which never touches the network.
 ### Develop locally, then flip one URL
 
 The endpoint examples talk to any OpenAI-compatible server, so the same
-agent code runs against free local inference and against a paid GPU:
+agent code runs against free local inference and against a paid GPU —
+`--runpod` is the only thing that changes:
 
 ```bash
-pip install "git+https://github.com/ronaakk/agent-guardrail.git#egg=agent-guardrail[openai]"
-
 # free: no GPU, no keys, no spend
 ollama serve && ollama pull qwen2.5:3b
 python examples/agent_loop_demo.py

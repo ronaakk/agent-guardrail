@@ -1,8 +1,22 @@
 """
-Thin adapter around the `runpod` Python SDK so Guardrail steps can wrap a
-real Serverless endpoint call and measure wall-clock time (including cold
-start) rather than token count -- RunPod bills by GPU-second, not tokens,
-so that's the number that actually maps to cost here.
+Thin adapter around the `runpod` Python SDK's native job API.
+
+## Which adapter you want
+
+This one is for **custom workers** -- endpoints where you wrote the
+handler and defined your own input schema. It uses `/runsync`, which
+blocks until the whole result is ready.
+
+If you deployed the **preset vLLM worker** (the usual choice for serving an
+LLM), use `openai_compat.py` instead. It speaks the OpenAI-compatible API
+that worker exposes, and more importantly it *streams* -- which is the only
+way to observe time-to-first-token. Without TTFT the guardrail can't
+separate prefill from decode, so its throughput check is stuck measuring
+end-to-end and will confuse a long prompt with a slow endpoint.
+
+The native path here also can't tell you a job is stalling until it either
+finishes or times out, which on per-second billing is the expensive way to
+find out.
 
 Requires: pip install runpod
 Requires: RUNPOD_API_KEY set in the environment, or passed explicitly.

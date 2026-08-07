@@ -6,3 +6,6 @@ dist/
 build/
 .env
 .venv/
+
+# Working notes for AI coding agents -- local only, not part of the package.
+CLAUDE.md

@@ -1,7 +1,7 @@
 """
 A realistic guarded agent loop against a real LLM endpoint.
 
-    # free, local, no GPU spend -- iterate here first:
+    # free, local, no GPU spend -- iterate here first after downloading ollama:
     ollama serve && ollama pull qwen2.5:3b
     python examples/agent_loop_demo.py
 
