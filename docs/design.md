@@ -102,9 +102,28 @@ queue  +  cold start  +  prefill  +  decode
                                      ^^^^^^ only this emits tokens
 ```
 
-So end-to-end tok/s drops whenever the **input** grows, even when
-generation is perfectly healthy. A math-heavy prompt with a long prefill
-reads exactly like a degraded endpoint.
+**Prefill** is the model reading your prompt — computing attention over
+every input token before it can emit the first output token. It's real
+GPU work and it scales with input length. **Decode** is the model writing,
+one token at a time. Only decode produces output.
+
+So "tokens per second" means two completely different things depending on
+what you divide by:
+
+| | prefill | decode | output | end-to-end tok/s | decode-only tok/s |
+| --- | --- | --- | --- | --- | --- |
+| normal prompt | 4s | 6s | 100 | 100/10 = **10** | 100/6 = **16.7** |
+| 3x longer prompt | 14s | 6s | 100 | 100/20 = **5** | 100/6 = **16.7** |
+| endpoint degraded | 4s | 26s | 100 | 100/30 = **3.3** | 100/26 = **3.8** |
+
+Row 2 is the whole problem. The model is generating at *exactly* the same
+speed as row 1 — nothing is wrong — but end-to-end tok/s halved, because
+the prompt got longer. A ratio breaker watching that number fires on a
+perfectly healthy call.
+
+Decode-only tok/s is identical in rows 1 and 2 (correct — same generation
+speed) and collapses only in row 3 (correct — the endpoint really is
+degrading). That's the signal you want.
 
 The fix isn't a better threshold, it's a better denominator. If you're
 streaming, mark the first token:
@@ -118,16 +137,28 @@ with guardrail.step("reason") as ctx:
     ctx.output_tokens = n
 ```
 
-One ambiguous number becomes two independent diagnoses:
+One ambiguous number becomes two measurements that move independently:
 
-| | slow to start | slow to generate | what it is | guard |
-| --- | --- | --- | --- | --- |
-| heavy prompt | yes | no | healthy, just thinking | *none — don't fire* |
-| queue / cold start | yes | no | paying to wait | `max_ttft_multiplier` |
-| degraded endpoint | no | yes | a real stall | `min_throughput_ratio` |
+| | TTFT (slow to start) | decode rate (slow to generate) | guard that fires |
+| --- | --- | --- | --- |
+| healthy, big prompt | high | normal | `max_ttft_multiplier` |
+| queue / cold start | high | normal | `max_ttft_multiplier` |
+| degraded endpoint | normal | **low** | `min_throughput_ratio` |
 
-Rows 1 and 2 look identical end-to-end and are completely different
-problems. Splitting TTFT out is what tells them apart.
+**Be precise about what this does and doesn't separate.** It cleanly
+separates *slow to start* from *slow to generate* — rows 1–2 from row 3.
+That's the split that matters, because only row 3 means the endpoint is
+actually degrading, and end-to-end tok/s confuses all three.
+
+It does **not** separate row 1 from row 2. A long prompt and a queue
+backup both show up as high TTFT with healthy decode, and
+`max_ttft_multiplier` fires on both. Telling those apart would need input
+token counts — prefill time scales with input length, so TTFT normalized
+by input tokens would do it. That isn't built.
+
+So the honest claim: TTFT tells you *you're paying to wait rather than to
+generate*. Which of the two reasons you're waiting for is still on you to
+work out.
 
 ### Evidence this matters
 
@@ -158,26 +189,42 @@ prefill in at full weight.
 
 ## Guard 4: the noise floors, and a bug I shipped
 
-Two floors:
+A ratio breaker will happily fire on garbage if you let it. Two floors
+decide when a sample is even worth judging.
 
-- **`min_step_seconds`** (default 0.25) gates *every* breaker. Under
-  per-second billing a 20ms step cost nothing, so halting a run over its
-  ratio is a false positive however bad the ratio looks.
-- **`min_output_tokens`** (default 20) applies *only* to end-to-end
-  samples, where fixed overhead swamps a short response.
+**`min_step_seconds`** (default 0.25) gates *every* breaker. If a step
+took 20ms, it cost essentially nothing — halting the run over its ratio is
+a false positive however bad the ratio looks. Under per-second billing the
+question that matters isn't "was this ratio bad" but "did this burn real
+time."
 
-That second one had a real bug in its first version, and it's worth
+**`min_output_tokens`** (default 20) skips the throughput check on very
+short responses. A 3-token answer like "Yes, correct." over 2 seconds
+computes to 1.5 tok/s, which looks catastrophic and is completely
+fine — the rate is dominated by fixed overhead, not by generation speed.
+
+That second floor had a real bug in its first version, and it's worth
 understanding because it's the kind that hides:
 
 > **The harder a stall gets, the fewer tokens come back. So a token-count
 > floor stops catching exactly the failures that matter most.**
 
 A 30-token stall tripped. A 2-token stall — a *worse* failure — was
-silently skipped as "too few tokens to judge." Inverted logic.
+silently skipped as "too few tokens to judge." The floor was protecting
+against false positives by creating a blind spot exactly where the failure
+was most severe. Inverted logic.
 
-Two fixes. First, the floor now only applies where prefill couldn't be
-separated, since with `mark_first_token()` the confound is gone and a
-3-token answer is a legitimate 3-token answer. Second:
+Two fixes.
+
+**First: the floor only applies to end-to-end samples now.** The reason
+short responses were untrustworthy was fixed overhead swamping the rate —
+but that overhead *is* prefill, and `mark_first_token()` removes it from
+the denominator. On a decode-only measurement, 3 tokens over 0.2s of
+decode is 15 tok/s (fine) and 3 tokens over 26s of decode is 0.1 tok/s
+(broken). Both are now judgeable, so the floor would only be throwing away
+good signal.
+
+**Second:**
 
 **`min_tokens_per_second`** — an absolute floor, no history needed. It's
 the only throughput guard that can fire on a step name's *first* call,
